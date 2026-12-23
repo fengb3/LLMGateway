@@ -1,22 +1,27 @@
 # LLMGateway
 
-个人设备使用的 .NET 10 网关，提供 HTTP 管理 API，无 GUI。每台设备有独立的网关 Key，Codex CLI 仍使用本人 ChatGPT 登录。订阅请求只发往固定的 ChatGPT Codex 上游，失败时不会自动切换到付费 API。请遵守套餐和工作区授权，禁止共用账号、代登录或为其他用户转发。
+为本人多台设备提供独立网关 Key、HTTP 管理 API 和分设备统计，基于 .NET 10，无 GUI。订阅转发只支持本人以 ChatGPT 登录的 Codex CLI，固定发往 ChatGPT Codex 上游，不提供通用订阅 API，也不会自动回退到付费 provider。禁止共用账号、代登录或替他人转发。
 
-## 快速启动
+**启用前先核对** [官方支持地区](https://help.openai.com/en/articles/7947663-chatgpt-supported-countries)、套餐和工作区资格，以及[本人登录穿过网关的要求](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway#sign-in-with-chatgpt-through-a-gateway)。本项目只用模拟身份做过协议验证，未验证真实授权或线上额度。地区不支持或资格未明确时保持关闭。
 
-Linux amd64 安装 Docker 后，在仓库根目录执行以下命令。示例使用源码本地构建，创建新的管理文件和持久卷。已有部署请先看[备份与升级](docs/deploy.md#数据与升级)。
+## 拉取并启动
+
+Linux amd64，使用普通 Docker 用户映射。以下以正式版 0.1.0 为例，发布前请替换为实际已公开的 RC 标签或镜像摘要。仅绑定本机，管理密钥通过只读文件挂载。已有部署请先看[备份与升级](docs/deploy.md#数据与升级)。
 
 ```sh
-docker build -t gateway:local .
-export GATEWAY_IMAGE=gateway:local
+image=ghcr.io/fengb3/llmgateway:0.1.0
+docker pull "$image"
 export GATEWAY_ADMIN_FILE=/etc/llmgateway/admin.key
 sudo install -d -m 0700 /etc/llmgateway
 sudo sh -ec 'set -C; umask 077; openssl rand -hex 32 > "$1"; chown 1654:1654 "$1"; chmod 0400 "$1"' sh "$GATEWAY_ADMIN_FILE"
-docker compose up -d --wait
-curl -fsS http://127.0.0.1:8080/health
+docker run -d --name llmgateway -p 127.0.0.1:8080:8080 -v gateway-data:/data \
+  --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,size=32m \
+  --mount type=bind,src="$GATEWAY_ADMIN_FILE",dst=/run/secrets/admin,readonly \
+  -e Gateway__AdminKeyFile=/run/secrets/admin "$image"
+curl --noproxy '*' -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8080/health
 ```
 
-使用已发布镜像时，跳过构建并把 `GATEWAY_IMAGE` 改为 `ghcr.io/fengb3/llmgateway:0.1.0` 或实际发布的版本或摘要。默认只绑定回环地址。管理文件必须能由容器 UID 1654 读取。其他用户映射、Rootless Podman、systemd 和 HTTPS 入口见[部署指南](docs/deploy.md)。
+管理文件只创建一次，容器 UID 1654 必须可读。管理端口不要直接暴露到公网。Compose、Rootless Podman、systemd 和 HTTPS 入口见[部署指南](docs/deploy.md)。
 
 ## 为每台设备发放和撤销 Key
 
@@ -47,6 +52,14 @@ admin apikeys/7 -X DELETE
 - **统计** `GET /admin/usage` 展示按设备、模型和日期聚合的转发用量。可选的 `POST /device/usage` 只用设备 Key，自报汇总单独查询 `GET /admin/usage/reported`。两者不能用于推算订阅剩余额度。[统计口径与限制](docs/usage.md)
 - **兼容模式** 默认 `Gateway__SubscriptionOnly=true` 拒绝 `/v1` 和 provider 管理。显式设为 false 并配置可信 HTTPS 地址才可使用原 OpenAI、Anthropic 兼容路由，可能产生费用。Codex 转发始终独立。
 
-## 开发验证
+## 客户端和验证
 
-安装 .NET 10 SDK，执行 `dotnet restore && dotnet test -c Release --no-restore`。使用假凭据和本地替身测试，不需要真实登录。容器冒烟执行 `python3 deploy/smoke.py gateway:local`。发布标签规则和匿名拉取检查见[交付说明](docs/deploy.md#验证和发布)。
+**启动 Codex 前**，让可信启动器核对实际生效的目标地址与本人预先确认的 HTTPS 域名、端口和 `/codex` 路径完全一致，并确认 `CODEX_GATEWAY_KEY` 非空且不含空白。任一检查失败就停止启动。**设备头缺失时，CLI 仍可能把本人令牌和账户头发到配置的地址**，网关返回 401 不能防止凭据发错目的地。
+
+| 入口 | 用途 |
+| --- | --- |
+| [Codex 配置](docs/codex-gateway.md) · [CLI 离线协议验证](docs/client-verification.md) | 双头认证、流式响应、缺失凭证和 401 排查 |
+| [ManInBlack 本地示例](docs/maninblack.md) | 独立的 IChatClient 示例。真实接入须另获应用授权，客户端直连官方接口，可选向网关自报统计，不能复用 Codex 登录 |
+| [性能方法与实测数据](docs/performance.md) | Windows 与 4 核 4 GiB Linux 容器对照，含原始 CSV 和独立压测 Dockerfile |
+
+安装 .NET 10 SDK 后运行 `dotnet restore && dotnet test -c Release --no-restore`。容器冒烟用 `docker build -t gateway:local . && python3 deploy/smoke.py gateway:local`。只读 CI 运行 ManInBlack 离线与回环用例，压测工具只构建。发布规则和匿名拉取检查见[交付说明](docs/deploy.md#验证和发布)。

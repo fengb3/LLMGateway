@@ -27,6 +27,8 @@ jobs:
           dotnet-version: 10.0.x
       - run: dotnet restore LLMGateway.slnx
       - run: dotnet test LLMGateway.slnx -c Release --no-restore
+      - name: Build benchmark and run isolated ManInBlack offline and loopback checks
+        run: bash deploy/check-integrations.sh
       - run: bash deploy/test-release.sh
       - run: bash deploy/check-context.sh
       - run: docker build --pull -t gateway:check .
