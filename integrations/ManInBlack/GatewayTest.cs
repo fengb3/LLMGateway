@@ -132,7 +132,18 @@ internal static class GatewayTest
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         while (true)
         {
-            var summary = await management.GetFromJsonAsync<JsonElement>("/admin/usage/reported", deadline.Token);
+            // The first asynchronous write creates the SQLite file before the schema commits.
+            // Retry only that transient summary status within the existing ten-second deadline.
+            JsonElement summary;
+            try
+            {
+                summary = await management.GetFromJsonAsync<JsonElement>("/admin/usage/reported", deadline.Token);
+            }
+            catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.ServiceUnavailable)
+            {
+                await Task.Delay(100, deadline.Token);
+                continue;
+            }
             Verify(summary.GetProperty("source").GetString() == "reported");
             var rows = summary.GetProperty("rows").EnumerateArray().ToArray();
             if (rows.Length < 2)
