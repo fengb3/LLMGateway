@@ -92,7 +92,7 @@ public sealed class CodexRelay(HttpClient client, IOptions<CodexRelayOptions> op
             if (status is 204 or 304)
                 return;
 
-            response.ContentType = upstream.Content.Headers.ContentType?.MediaType switch
+            response.ContentType = upstream.Content.Headers.ContentType?.MediaType?.ToLowerInvariant() switch
             {
                 "text/event-stream" => "text/event-stream",
                 "application/json" => "application/json",
@@ -102,10 +102,26 @@ public sealed class CodexRelay(HttpClient client, IOptions<CodexRelayOptions> op
             response.Headers["X-Accel-Buffering"] = "no";
             await using var stream = await upstream.Content.ReadAsStreamAsync(cancel);
             var buffer = new byte[64 * 1024];
+            var checkPrefix = post && response.ContentType == "application/octet-stream";
             int count;
             while ((count = await stream.ReadAsync(buffer, cancel)) != 0)
             {
                 Progress();
+                // Some Codex responses carry SSE without a usable Content-Type. Decide before
+                // the first write so the client and the usage observer see the same framing.
+                if (checkPrefix)
+                {
+                    checkPrefix = false;
+                    bool? isSse;
+                    while ((isSse = IsEventStream(buffer.AsSpan(0, count))) is null)
+                    {
+                        int more = await stream.ReadAsync(buffer.AsMemory(count), cancel);
+                        if (more == 0) break;
+                        count += more;
+                        Progress();
+                    }
+                    if (isSse == true) response.ContentType = "text/event-stream";
+                }
                 await response.Body.WriteAsync(buffer.AsMemory(0, count), cancel);
                 await response.Body.FlushAsync(cancel);
                 Progress();
@@ -128,6 +144,26 @@ public sealed class CodexRelay(HttpClient client, IOptions<CodexRelayOptions> op
                 _ => 502
             };
         }
+    }
+
+    // null means a fragmented field prefix. At most nine bytes (BOM + "event:") are needed.
+    private static bool? IsEventStream(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.StartsWith("\uFEFF"u8)) bytes = bytes[3..];
+        else if ("\uFEFF"u8.StartsWith(bytes)) return null;
+        if (bytes.IsEmpty) return null;
+        ReadOnlySpan<byte> field = bytes[0] switch
+        {
+            (byte)'e' => "event:"u8,
+            (byte)'d' => "data:"u8,
+            (byte)'i' => "id:"u8,
+            (byte)'r' => "retry:"u8,
+            (byte)':' => ":"u8,
+            _ => default
+        };
+        if (field.IsEmpty) return false;
+        if (field.StartsWith(bytes) && bytes.Length < field.Length) return null;
+        return bytes.StartsWith(field);
     }
 
     // The request stream belongs to Kestrel. Bound chunked bodies even on other hosts.

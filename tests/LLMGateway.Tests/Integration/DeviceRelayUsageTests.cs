@@ -166,6 +166,45 @@ public sealed class DeviceRelayUsageTests : IAsyncLifetime
         Assert.Equal(output, row.GetProperty("outputTokens").GetInt32());
     }
 
+    [Theory]
+    [InlineData("application/octet-stream", "event: response.completed\r\n")]
+    [InlineData(null, "")]
+    [InlineData("text/plain", ": keep-alive\n\n")]
+    [InlineData("application/octet-stream", "\uFEFF")]
+    [InlineData("TEXT/EVENT-STREAM", "")]
+    public async Task FragmentedCodexEventsAreMeteredEvenWithoutSseContentType(string? media, string prefix)
+    {
+        var device = await Create("streaming");
+        const string completed = """{"type":"response.completed","response":{"model":"gpt-synthetic","usage":{"input_tokens":71,"output_tokens":13,"input_tokens_details":{"cached_tokens":4},"output_tokens_details":{"reasoning_tokens":2}}}}""";
+        var body = prefix + "data: " + completed + "\r\n\r\n";
+        _upstream.CustomBody = body;
+        _upstream.MediaType = media;
+        using var request = new HttpRequestMessage(HttpMethod.Post, Responses);
+        request.Headers.Authorization = new("Bearer", Login);
+        request.Headers.Add("X-Gateway-Key", device.Key);
+        request.Content = new StringContent("""{"model":"gpt-first","stream":true}""", Encoding.UTF8, "application/json");
+        using var response = await _client.SendAsync(request);
+        response.EnsureSuccessStatusCode();
+        Assert.Equal(Encoding.UTF8.GetBytes(body), await response.Content.ReadAsByteArrayAsync());
+        var row = Assert.Single(await ReadFinalUsage());
+        AssertUsage(row, device.Id, 1, 71, 13);
+        Assert.Equal(4, row.GetProperty("cachedTokens").GetInt32());
+        Assert.Equal(2, row.GetProperty("reasoningTokens").GetInt32());
+        Assert.Equal(0, row.GetProperty("partial").GetInt32());
+        Assert.Equal(0, row.GetProperty("unknown").GetInt32());
+        Assert.Equal("text/event-stream", response.Content.Headers.ContentType?.MediaType);
+    }
+
+    [Fact]
+    public async Task UnlabelledJsonRemainsNonStreaming()
+    {
+        var device = await Create("json");
+        _upstream.CustomBody = """{"model":"gpt-synthetic","usage":{"input_tokens":9,"output_tokens":6}}""";
+        _upstream.MediaType = null;
+        Assert.Equal(_upstream.CustomBody, await Infer(device.Key, "gpt-first"));
+        AssertUsage(Assert.Single(await ReadFinalUsage()), device.Id, 1, 9, 6);
+    }
+
     [Fact]
     public async Task MissingOrConflictingCredentialsNeverReachRelayOrMeter()
     {
@@ -242,10 +281,10 @@ public sealed class DeviceRelayUsageTests : IAsyncLifetime
         return $"data: {data}\r\n\r\ndata: {data}\r\n\r\n";
     }
 
-    private sealed class Fragments(string data) : MemoryStream(Encoding.UTF8.GetBytes(data))
+    private sealed class Fragments(string data, int size = 7) : MemoryStream(Encoding.UTF8.GetBytes(data))
     {
         public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
-            base.ReadAsync(buffer[..Math.Min(7, buffer.Length)], cancellationToken);
+            base.ReadAsync(buffer[..Math.Min(size, buffer.Length)], cancellationToken);
     }
 
     private sealed class Upstream : HttpMessageHandler
@@ -254,6 +293,8 @@ public sealed class DeviceRelayUsageTests : IAsyncLifetime
         public readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int Calls;
         public bool Cancelled;
+        public string? CustomBody;
+        public string? MediaType = "text/event-stream";
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
@@ -286,8 +327,10 @@ public sealed class DeviceRelayUsageTests : IAsyncLifetime
                 throw new HttpRequestException("Synthetic transport timeout", new TimeoutException());
             }
             Assert.True(model is "gpt-first" or "gpt-second");
-            var content = new StreamContent(new Fragments(model == "gpt-first" ? StreamBody(11, 3) : StreamBody(19, 7)));
-            content.Headers.ContentType = new MediaTypeHeaderValue("text/event-stream");
+            var content = new StreamContent(CustomBody is { } body
+                ? new Fragments(body, 1)
+                : new Fragments(model == "gpt-first" ? StreamBody(11, 3) : StreamBody(19, 7)));
+            if (MediaType != null) content.Headers.ContentType = new MediaTypeHeaderValue(MediaType);
             return new(HttpStatusCode.OK) { Content = content };
         }
     }

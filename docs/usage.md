@@ -24,6 +24,7 @@ GET /admin/usage?from=2026-01-01&to=2026-01-31&deviceId=7&groupBy=device,model&l
 - `requests` 等于 `success + failed + incomplete + cancelled`。HTTP 非 2xx、异常或失败终止事件记失败，请求取消优先记取消，已观察到的 SSE 流没有终止事件记 incomplete。按每个 HTTP 请求计一次，保留第一个终止事件。非流式缺少状态时按 HTTP 结果统计。`durationMs` 为累计毫秒数。
 - `inputTokens`、`outputTokens` 只汇总同时有有效输入和输出的请求。`cachedTokens` 属于输入，`reasoningTokens` 属于输出，不再相加。Anthropic 输入合并普通、缓存读取和创建量，缓存子集仅指读取。兼容模式只能看到网关实际返回的字段。
 - `unknown`、`unknownCached`、`unknownReasoning` 分别表示缺失完整用量、缓存量、推理量的请求数。全未知时对应量为 null，部分未知时为已知小计。缺失用量不按零估算，也不能据此推算订阅百分比。
+- 对于 `POST /codex/responses`，若上游缺少可识别的响应类型，转发层最多检查开头 9 字节，识别分片的 SSE 字段或注释，兼容 UTF-8 BOM。识别成功后向客户端和计量模块标明 `text/event-stream`，保持原始字节和流式发送。已明确标注的 JSON 和模型列表不做前缀识别。
 - 旁路仅暂存单个 SSE 事件的数据或单次非流式 JSON，解析缓冲上限 128 KiB。超过限制或 JSON 解析失败时 `partial` 请求数增加，转发字节原样保留，下一个 SSE 事件可继续解析。压缩或其他无法解析的内容可能丢失用量。正文、提示词、身份和密钥不写入统计库。
 
 ## 一致性与恢复

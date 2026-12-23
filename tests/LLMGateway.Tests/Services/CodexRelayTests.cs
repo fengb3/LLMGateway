@@ -288,11 +288,30 @@ public sealed class CodexRelayTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData("eve")]
+    [InlineData("data without a colon")]
+    [InlineData("binary payload")]
+    public async Task UnknownPayloadIsPreservedEvenAtEarlyEof(string payload)
+    {
+        serve = async ctx =>
+        {
+            await ctx.Request.Body.CopyToAsync(Stream.Null);
+            ctx.Response.ContentType = "application/octet-stream";
+            await ctx.Response.WriteAsync(payload);
+        };
+        using var body = new StringContent("{}", Encoding.UTF8, "application/json");
+        using var result = await client.PostAsync("/codex/responses", body).WaitAsync(Deadline);
+        Assert.Equal("application/octet-stream", result.Content.Headers.ContentType?.MediaType);
+        Assert.Equal(payload, await result.Content.ReadAsStringAsync());
+    }
+
+    [Theory]
     [InlineData("completed")]
+    [InlineData("completed", "application/octet-stream")]
     [InlineData("failed")]
     [InlineData("abort")]
     [InlineData("cancel")]
-    public async Task LiveStream(string end)
+    public async Task LiveStream(string end, string media = "text/event-stream")
     {
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -300,7 +319,7 @@ public sealed class CodexRelayTests : IAsyncLifetime
         {
             Assert.Equal("/backend-api/codex/responses", ctx.Request.Path.Value);
             await ctx.Request.Body.CopyToAsync(Stream.Null);
-            ctx.Response.ContentType = "text/event-stream";
+            ctx.Response.ContentType = media;
             await ctx.Response.WriteAsync("data: first\n\n");
             await ctx.Response.Body.FlushAsync();
             using var registration = ctx.RequestAborted.Register(() => cancelled.TrySetResult());

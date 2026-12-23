@@ -10,6 +10,7 @@ internal sealed class UsageObserver
     internal const int MaxBytes = 128 * 1024;
     private readonly MemoryStream _buffer = new();
     private int _lineStart;
+    private bool _firstLine = true;
     private bool _skip, _empty = true, _cr, _stream, _terminal;
     private string? _event;
     private Outcome _result;
@@ -63,19 +64,21 @@ internal sealed class UsageObserver
         }
         else if (!_skip)
         {
-            var line = _buffer.GetBuffer().AsSpan(_lineStart, (int)_buffer.Length - _lineStart);
+            var destination = _buffer.GetBuffer().AsSpan(_lineStart, (int)_buffer.Length - _lineStart);
+            var line = _firstLine && destination.StartsWith("\uFEFF"u8) ? destination[3..] : destination;
             if (line.StartsWith("event:"u8) && line.Length <= 64)
                 _event = System.Text.Encoding.UTF8.GetString(line[6..]).Trim();
             if (line.StartsWith("data:"u8))
             {
                 var data = line[5..];
                 if (data.StartsWith(" "u8)) data = data[1..];
-                data.CopyTo(line);
-                line[data.Length] = (byte)'\n';
+                data.CopyTo(destination);
+                destination[data.Length] = (byte)'\n';
                 _lineStart += data.Length + 1;
             }
         }
         _buffer.SetLength(_lineStart);
+        _firstLine = false;
         _empty = true;
     }
 
