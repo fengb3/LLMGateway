@@ -1,3 +1,4 @@
+using LLMGateway.Configuration;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.Options;
 using System.Net;
@@ -28,20 +29,21 @@ public sealed class CodexRelayOptions
     public TimeSpan IdleTimeout { get; set; } = TimeSpan.FromMinutes(5);
 }
 
-public sealed class CodexRelay(HttpClient client, IOptions<CodexRelayOptions> options)
+public sealed class CodexRelay(HttpClient client, IOptions<CodexRelayOptions> options, IOptions<GatewayOptions> gateway)
 {
+    internal bool UsesServerLogin => gateway.Value.UsesServerLogin;
     internal const long MaxBytes = 200L * 1024 * 1024;
     private const string Origin = "https://chatgpt.com/backend-api/codex/";
     private static readonly string[] RequestHeaders =
     [
-        "Authorization", "ChatGPT-Account-ID", "User-Agent", "Originator", "Version",
+        "User-Agent", "Originator", "Version",
         "Accept", "OpenAI-Beta", "Session-Id", "Thread-Id", "Session_id", "Conversation_id",
         "X-Codex-Parent-Thread-Id", "X-OpenAI-Subagent",
         "X-Codex-Turn-State", "X-Codex-Turn-Metadata", "X-Codex-Beta-Features",
         "X-Codex-Window-Id", "X-Client-Request-Id", "If-None-Match"
     ];
 
-    internal async Task ForwardAsync(HttpContext context, bool post, string query)
+    internal async Task ForwardAsync(HttpContext context, bool post, string query, bool v1)
     {
         var request = context.Request;
         var response = context.Response;
@@ -52,23 +54,52 @@ public sealed class CodexRelay(HttpClient client, IOptions<CodexRelayOptions> op
         void Progress() => deadline.CancelAfter(idleTimeout);
         Progress();
         var cancel = deadline.Token;
+        if (!post && UsesServerLogin && query.Length == 0) query = "?client_version=0.180.0";
         using var outgoing = new HttpRequestMessage(post ? HttpMethod.Post : HttpMethod.Get,
             Origin + (post ? "responses" : "models" + query));
         foreach (var name in RequestHeaders)
             if (request.Headers.TryGetValue(name, out var values))
                 outgoing.Headers.TryAddWithoutValidation(name, values.ToArray());
 
-        if (post)
+        var socket = gateway.Value.CodexSessionSocket;
+        if (socket is null)
         {
-            outgoing.Content = new Upload(request.Body, request.ContentLength, Progress);
-            outgoing.Content.Headers.ContentType = new("application/json");
+            outgoing.Headers.TryAddWithoutValidation("Authorization", request.Headers.Authorization.ToArray());
+            if (request.Headers.TryGetValue("ChatGPT-Account-ID", out var account))
+                outgoing.Headers.TryAddWithoutValidation("ChatGPT-Account-ID", account.ToArray());
+        }
+        else if (!await CodexSession.AuthorizeAsync(socket, outgoing, cancel))
+        {
+            if (!cancel.IsCancellationRequested) await LoginUnavailable(response, cancel);
+            return;
         }
 
         try
         {
+            var aggregate = false;
+            if (post)
+            {
+                if (v1 && !ResponsesAdapter.NativeUpload(request))
+                {
+                    var converted = await ResponsesAdapter.PrepareAsync(request, Progress, cancel);
+                    outgoing.Content = converted.Content;
+                    aggregate = !converted.Stream;
+                    outgoing.Headers.Accept.Clear();
+                    outgoing.Headers.Accept.Add(new("text/event-stream"));
+                }
+                else outgoing.Content = new Upload(request.Body, request.ContentLength, Progress);
+                outgoing.Content.Headers.ContentType = new("application/json");
+            }
             using var upstream = await client.SendAsync(outgoing, HttpCompletionOption.ResponseHeadersRead, cancel);
             Progress();
             var status = (int)upstream.StatusCode;
+            if (socket is not null && status == 401)
+            {
+                // Never retry a POST or confuse an upstream session problem with a bad device key.
+                await CodexSession.InvalidateAsync(socket, outgoing, cancel);
+                await LoginUnavailable(response, cancel);
+                return;
+            }
             if ((status is >= 300 and < 400 && status != 304) || status < 200)
             {
                 response.StatusCode = 502;
@@ -101,6 +132,11 @@ public sealed class CodexRelay(HttpClient client, IOptions<CodexRelayOptions> op
             context.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
             response.Headers["X-Accel-Buffering"] = "no";
             await using var stream = await upstream.Content.ReadAsStreamAsync(cancel);
+            if (v1 && (!post || aggregate))
+            {
+                await ResponsesAdapter.WriteResultAsync(response, stream, post, Progress, cancel);
+                return;
+            }
             var buffer = new byte[64 * 1024];
             var checkPrefix = post && response.ContentType == "application/octet-stream";
             int count;
@@ -127,7 +163,7 @@ public sealed class CodexRelay(HttpClient client, IOptions<CodexRelayOptions> op
                 Progress();
             }
         }
-        catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
+        catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or InvalidDataException)
         {
             if (response.HasStarted || context.RequestAborted.IsCancellationRequested)
             {
@@ -144,6 +180,14 @@ public sealed class CodexRelay(HttpClient client, IOptions<CodexRelayOptions> op
                 _ => 502
             };
         }
+    }
+
+    private static Task LoginUnavailable(HttpResponse response, CancellationToken token)
+    {
+        response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+        response.ContentType = "application/json";
+        response.Headers.CacheControl = "no-store";
+        return response.WriteAsync("""{"error":{"code":"server_login_unavailable","message":"Server login unavailable."}}""", token);
     }
 
     // null means a fragmented field prefix. At most nine bytes (BOM + "event:") are needed.

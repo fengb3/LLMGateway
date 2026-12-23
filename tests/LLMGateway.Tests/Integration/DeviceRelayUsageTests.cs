@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using LLMGateway.Configuration;
@@ -67,7 +68,7 @@ public sealed class DeviceRelayUsageTests : IAsyncLifetime
         _app.UseMiddleware<ApiKeyMiddleware>();
         _app.UseMiddleware<UsageMiddleware>();
         _app.MapAdminApiKeyEndpoints();
-        _app.MapCodexEndpoints();
+        _app.MapCodexEndpoints(serverLogin: true);
         _app.MapUsage();
         _app.MapChatCompletionEndpoints();
         _app.MapGet("/health", () => Results.Ok());
@@ -118,6 +119,143 @@ public sealed class DeviceRelayUsageTests : IAsyncLifetime
         foreach (var field in new[] { "pending", "dropped", "writeErrors" })
             Assert.Equal(0, health.GetProperty(field).GetInt32());
         return doc.RootElement.GetProperty("rows").EnumerateArray().Select(r => r.Clone()).ToArray();
+    }
+
+    private sealed class SessionStub : IAsyncDisposable
+    {
+        private readonly Socket _listener = new(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        private readonly CancellationTokenSource _stop = new();
+        private readonly Task _job;
+        public string Reply = JsonSerializer.Serialize(new { access = Login, account = "account-owner", expires = 4000000000 });
+        public int Calls;
+        public TaskCompletionSource<string> Rejected = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public SessionStub(IOptions<GatewayOptions> options)
+        {
+            var path = Path.Combine(Path.GetTempPath(), $"gw-{Guid.NewGuid():N}.sock");
+            options.Value.CodexSessionSocket = path;
+            _listener.Bind(new UnixDomainSocketEndPoint(path));
+            _listener.Listen(8);
+            _job = Run();
+        }
+
+        private async Task Run()
+        {
+            try
+            {
+                while (true)
+                {
+                    using var connection = await _listener.AcceptAsync(_stop.Token);
+                    using var stream = new NetworkStream(connection);
+                    using var reader = new StreamReader(stream);
+                    var cmd = await reader.ReadLineAsync(_stop.Token);
+                    if (cmd == "session")
+                    {
+                        Interlocked.Increment(ref Calls);
+                        await stream.WriteAsync(Encoding.UTF8.GetBytes(Reply), _stop.Token);
+                    }
+                    else Rejected.TrySetResult(cmd ?? "");
+                }
+            }
+            catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await _stop.CancelAsync();
+            await _job;
+            _listener.Dispose();
+            _stop.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task ServerSessionUsesOnlyDeviceKeysAndMetersResponsesPerDevice()
+    {
+        await using var session = new SessionStub(_app.Services.GetRequiredService<IOptions<GatewayOptions>>());
+        _upstream.ServerLogin = true;
+        var a = await Create("desktop");
+        var b = await Create("laptop");
+        const string simple = """{"model":"gpt-first","input":"hello"}""";
+        foreach (var path in new[] { Responses, "/v1/responses" })
+        {
+            await Send(HttpMethod.Post, path, HttpStatusCode.Unauthorized, json: simple);
+            await Send(HttpMethod.Post, path, HttpStatusCode.Unauthorized, Writer, json: simple);
+            await Send(HttpMethod.Post, path, HttpStatusCode.Unauthorized, Login, a.Key, simple);
+            await Send(HttpMethod.Post, path, HttpStatusCode.Unauthorized, a.Key, b.Key, simple);
+            await Send(HttpMethod.Post, path, HttpStatusCode.Unauthorized, a.Key, json: simple, legacy: b.Key);
+        }
+        using (var spoof = new HttpRequestMessage(HttpMethod.Get, "/v1/models"))
+        {
+            spoof.Headers.Authorization = new("Bearer", a.Key);
+            spoof.Headers.Add("ChatGPT-Account-ID", "untrusted");
+            using var result = await _client.SendAsync(spoof);
+            Assert.Equal(HttpStatusCode.Unauthorized, result.StatusCode);
+        }
+        await Send(HttpMethod.Post, "/v1/chat/completions", HttpStatusCode.Forbidden, a.Key, json: "{}");
+        Assert.Equal(0, session.Calls);
+        var models = await Send(HttpMethod.Get, "/v1/models", HttpStatusCode.OK, a.Key);
+        Assert.Contains("gpt-first", models);
+        Assert.DoesNotContain("gpt-hidden", models);
+        var body = await Send(HttpMethod.Post, "/v1/responses", HttpStatusCode.OK, a.Key, json: simple);
+        using (var doc = JsonDocument.Parse(body))
+            Assert.Equal(11, doc.RootElement.GetProperty("usage").GetProperty("input_tokens").GetInt32());
+        Assert.Equal(StreamBody(19, 7), await Send(HttpMethod.Post, "/v1/responses", HttpStatusCode.OK,
+            device: b.Key, json: """{"model":"gpt-second","stream":true,"input":"hello"}"""));
+        await Send(HttpMethod.Put, $"{Keys}/{a.Id}", HttpStatusCode.OK, Writer, json: """{"isActive":false}""");
+        await Send(HttpMethod.Post, "/v1/responses", HttpStatusCode.Unauthorized, a.Key, json: simple);
+        _upstream.CheckNormalized = false;
+        await Send(HttpMethod.Post, Responses, HttpStatusCode.OK, b.Key, json: """{"model":"gpt-second"}""");
+        Assert.Equal(4, session.Calls);
+        Assert.Equal(4, _upstream.Calls);
+        Assert.Collection(await ReadFinalUsage(), row => AssertUsage(row, a.Id, 1, 11, 3),
+            row => AssertUsage(row, b.Id, 2, 38, 14));
+    }
+
+    [Fact]
+    public async Task MissingExpiredInvalidAndRejectedSessionNeverReplayOrLeak()
+    {
+        var settings = _app.Services.GetRequiredService<IOptions<GatewayOptions>>();
+        settings.Value.CodexSessionSocket = Path.Combine(_root.FullName, "missing");
+        var a = await Create("desktop");
+        const string path = "/v1/responses", simple = """{"model":"gpt-first","input":"hello"}""";
+        await Send(HttpMethod.Post, path, HttpStatusCode.ServiceUnavailable, a.Key, json: simple);
+        await using var session = new SessionStub(settings);
+        var valid = session.Reply;
+        foreach (var invalid in new[] { "{}", "not json", "", valid.Replace("4000000000", "1"),
+            valid.Replace("account-owner", "bad header"), valid.Replace(Login, "sk-gw-wrong"), new string('a', 24576) })
+        {
+            session.Reply = invalid;
+            var error = await Send(HttpMethod.Post, path, HttpStatusCode.ServiceUnavailable, a.Key, json: simple);
+            Assert.DoesNotContain(Login, error);
+            Assert.DoesNotContain(a.Key, error);
+        }
+        Assert.Equal(0, _upstream.Calls);
+        session.Reply = valid;
+        _upstream.ServerLogin = _upstream.Reject = true;
+        var message = await Send(HttpMethod.Post, path, HttpStatusCode.ServiceUnavailable, a.Key, json: simple);
+        Assert.Contains("server_login_unavailable", message);
+        Assert.DoesNotContain(Login, message);
+        Assert.Matches("^rejected [0-9a-f]{64}$", await session.Rejected.Task.WaitAsync(TimeSpan.FromSeconds(4)));
+        Assert.Equal(1, _upstream.Calls);
+    }
+
+    [Fact]
+    public async Task CompatibilityRejectsMalformedOrTruncatedStreamsAndPreservesOutputItems()
+    {
+        await using var session = new SessionStub(_app.Services.GetRequiredService<IOptions<GatewayOptions>>());
+        var a = await Create("cli");
+        const string path = "/v1/responses", simple = """{"model":"gpt-first","input":"hello"}""";
+        foreach (var invalid in new[] { "[]", "{", "{}", """{"input":"ok","model":"gpt-first","store":true}""",
+            """{"input":"a","model":"gpt-first","model":"b"}""" })
+            await Send(HttpMethod.Post, path, HttpStatusCode.BadRequest, a.Key, json: invalid);
+        Assert.Equal(0, _upstream.Calls);
+        _upstream.ServerLogin = true;
+        _upstream.CustomBody = "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"id\":\"msg_1\"}}\n\n";
+        await Send(HttpMethod.Post, path, HttpStatusCode.BadGateway, a.Key, json: simple);
+        _upstream.CustomBody += StreamBody(11, 3);
+        var body = await Send(HttpMethod.Post, path, HttpStatusCode.OK, a.Key, json: simple);
+        Assert.Contains("msg_1", body);
     }
 
     [Fact]
@@ -293,6 +431,8 @@ public sealed class DeviceRelayUsageTests : IAsyncLifetime
         public readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int Calls;
         public bool Cancelled;
+        public bool ServerLogin, Reject;
+        public bool CheckNormalized = true;
         public string? CustomBody;
         public string? MediaType = "text/event-stream";
 
@@ -302,16 +442,28 @@ public sealed class DeviceRelayUsageTests : IAsyncLifetime
             Assert.Equal($"Bearer {Login}", Assert.Single(request.Headers.GetValues("Authorization")));
             Assert.False(request.Headers.Contains("X-Gateway-Key"));
             Assert.False(request.Headers.Contains("X-Api-Key"));
+            if (ServerLogin)
+            {
+                Assert.Equal("account-owner", Assert.Single(request.Headers.GetValues("ChatGPT-Account-ID")));
+                if (Reject) return new(HttpStatusCode.Unauthorized) { Content = new StringContent(Login) };
+            }
             if (request.Method == HttpMethod.Get)
             {
                 Assert.Equal("/backend-api/codex/models", request.RequestUri!.AbsolutePath);
-                return new(HttpStatusCode.OK) { Content = new StringContent("{}", Encoding.UTF8, "application/json") };
+                var modelsBody = ServerLogin ? """{"models":[{"slug":"gpt-first","visibility":"list"},{"slug":"gpt-hidden","visibility":"hide"}]}""" : "{}";
+                return new(HttpStatusCode.OK) { Content = new StringContent(modelsBody, Encoding.UTF8, "application/json") };
             }
             Assert.Equal(HttpMethod.Post, request.Method);
             Assert.Equal("/backend-api/codex/responses", request.RequestUri!.AbsolutePath);
             Assert.False(request.Content!.Headers.Contains("X-Gateway-Key"));
             using var doc = JsonDocument.Parse(await request.Content.ReadAsStringAsync(token));
             var model = doc.RootElement.GetProperty("model").GetString();
+            if (ServerLogin && CheckNormalized)
+            {
+                Assert.True(doc.RootElement.GetProperty("stream").GetBoolean());
+                Assert.False(doc.RootElement.GetProperty("store").GetBoolean());
+                Assert.Equal("hello", doc.RootElement.GetProperty("input")[0].GetProperty("content")[0].GetProperty("text").GetString());
+            }
             if (model == "gpt-timeout")
             {
                 Entered.TrySetResult();

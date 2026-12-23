@@ -1,6 +1,8 @@
 # LLMGateway
 
-为本人多台设备提供独立网关 Key、HTTP 管理 API 和分设备统计，基于 .NET 10，无 GUI。订阅转发只支持本人以 ChatGPT 登录的 Codex CLI，固定发往 ChatGPT Codex 上游，不提供通用订阅 API，也不会自动回退到付费 provider。禁止共用账号、代登录或替他人转发。
+为本人多台设备提供独立网关 Key、HTTP 管理 API 和分设备统计，基于 .NET 10，无 GUI。订阅转发固定发往 ChatGPT Codex 上游，不会回退到付费 provider。禁止共用账号、代登录或替他人转发。
+
+从 0.2.0-rc.1 源码构建时，可选[个人主机登录模式](docs/server-login.md)。本人在自己控制的主机登录 Codex，各设备使用各自的 Bearer Key 调用 `GET /v1/models` 与 `POST /v1/responses`，本地 Codex 仍操作本地文件。默认保持原有双头认证。两种方式互斥。
 
 **启用前先核对** [官方支持地区](https://help.openai.com/en/articles/7947663-chatgpt-supported-countries)、套餐和工作区资格，以及[本人登录穿过网关的要求](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway#sign-in-with-chatgpt-through-a-gateway)。CI 使用模拟身份做协议验证，实际可用模型和额度取决于本人登录的账号。地区不支持或资格未明确时保持关闭。
 
@@ -50,7 +52,7 @@ admin apikeys/7 -X DELETE
 - **管理** 通过回环或受保护的隧道访问 `/admin/*`，仍需管理 Key。可另设 `Gateway__AdminApiKeys__0__Key` 和 `Gateway__AdminApiKeys__0__ReadOnly=true` 供只读查询。管理文件缺失或不可读时拒绝全部管理请求。[设备与权限](docs/access.md)
 - **推理** 仅向本人信任的 HTTPS 网关发送凭据。基址为 `https://gateway.example/codex`，设备 Key 通过 `X-Gateway-Key` 发送，客户端本人登录使用 `Authorization`。网关在转发期间可见凭证和正文。不要上传登录文件，不要把管理 Key 配到客户端。[Codex CLI 配置](docs/codex-gateway.md)
 - **统计** `GET /admin/usage` 展示按设备、模型和日期聚合的转发用量。可选的 `POST /device/usage` 只用设备 Key，自报汇总单独查询 `GET /admin/usage/reported`。两者不能用于推算订阅剩余额度。[统计口径与限制](docs/usage.md)
-- **兼容模式** 默认 `Gateway__SubscriptionOnly=true` 拒绝 `/v1` 和 provider 管理。显式设为 false 并配置可信 HTTPS 地址才可使用原 OpenAI、Anthropic 兼容路由，可能产生费用。Codex 转发始终独立。
+- **兼容模式** 默认 `Gateway__SubscriptionOnly=true` 拒绝付费 provider 管理及路由。个人主机登录模式仅额外开放上述两个 `/v1` 路径。关闭 SubscriptionOnly 后才可使用原 OpenAI、Anthropic 兼容路由，可能产生费用，此时禁止启用个人主机登录。
 
 ## 客户端和验证
 

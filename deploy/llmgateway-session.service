@@ -1,0 +1,17 @@
+[Unit]
+Description=Private Codex session for LLMGateway
+
+[Service]
+Type=exec
+EnvironmentFile=%h/.config/llmgateway/session.env
+ExecStart=/usr/bin/python3 -I %h/.local/lib/llmgateway/codex_session.py --cli %h/.local/bin/codex --peer-uid $GATEWAY_UID --socket %t/llmgateway-session/session.sock
+ExecStartPost=/usr/bin/timeout 8 /bin/sh -c 'until test -S "%t/llmgateway-session/session.sock"; do sleep .1; done'
+Restart=on-failure
+RestartSec=4
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+[Install]
+WantedBy=default.target

@@ -8,6 +8,9 @@ public class GatewayOptions
     public bool SubscriptionOnly { get; set; } = true;
     public int MaxConcurrentRequestsPerDevice { get; set; } = 4;
     public string? AdminKeyFile { get; set; }
+    // Opt in only on the owner's private host. Never accept a session source from HTTP.
+    public string? CodexSessionSocket { get; set; }
+    internal bool UsesServerLogin => CodexSessionSocket is not null;
     public List<string> AllowedProviderBaseUrls { get; set; } = [];
 
     internal static bool ValidToken(string? value) =>

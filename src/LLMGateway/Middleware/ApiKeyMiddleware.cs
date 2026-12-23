@@ -27,7 +27,8 @@ public sealed class ApiKeyMiddleware(RequestDelegate next)
 
         var settings = options.Value;
         var admin = path.StartsWithSegments("/admin");
-        var codex = path.StartsWithSegments("/codex");
+        var codex = path.StartsWithSegments("/codex") ||
+            (settings.UsesServerLogin && (path == "/v1/models" || path == "/v1/responses"));
         var report = path == "/device/usage" && HttpMethods.IsPost(request.Method);
         if (!admin && !codex && !report && !path.StartsWithSegments("/v1"))
         {
@@ -37,7 +38,7 @@ public sealed class ApiKeyMiddleware(RequestDelegate next)
 
         if (admin)
             context.Response.Headers.CacheControl = "no-store";
-        if (settings.SubscriptionOnly && (path.StartsWithSegments("/v1") || path.StartsWithSegments("/admin/providers")))
+        if (settings.SubscriptionOnly && !codex && (path.StartsWithSegments("/v1") || path.StartsWithSegments("/admin/providers")))
         {
             context.Response.StatusCode = 403;
             return;
@@ -64,6 +65,23 @@ public sealed class ApiKeyMiddleware(RequestDelegate next)
         var bearer = Bearer(headers);
         if (codex)
         {
+            if (settings.UsesServerLogin)
+            {
+                // The Bearer in this mode is a device key. Reject ambiguous credentials,
+                // including a caller-selected account, before acquiring a device slot.
+                var headerKey = headers.ContainsKey(DeviceHeader);
+                var supplied = headerKey ? Single(headers, DeviceHeader) : bearer;
+                if (headerKey == headers.ContainsKey("Authorization") || supplied is null ||
+                    headers.ContainsKey(LegacyHeader) || headers.ContainsKey("ChatGPT-Account-ID") ||
+                    headers.ContainsKey("X-Inference-Authorization") || headers.ContainsKey("Proxy-Authorization") ||
+                    headers.ContainsKey("X-Gateway-Token"))
+                {
+                    await Unauthorized(context);
+                    return;
+                }
+                await AuthenticateDevice(context, repo, supplied, settings);
+                return;
+            }
             var device = Single(headers, DeviceHeader);
             if (headers.ContainsKey(LegacyHeader) || device is null || bearer is null ||
                 bearer.StartsWith("sk-gw-", StringComparison.OrdinalIgnoreCase) ||

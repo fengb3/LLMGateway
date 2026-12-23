@@ -10,7 +10,7 @@ internal sealed class UsageMiddleware(RequestDelegate next)
     {
         var path = context.Request.Path;
         if (!HttpMethods.IsPost(context.Request.Method) ||
-            !(path.Equals("/codex/responses") ||
+            !(path.Equals("/codex/responses") || path.Equals("/v1/responses") ||
               path.Equals("/v1/chat/completions") || path.Equals("/v1/messages") ||
               path.Equals("/codex/responses/") || path.Equals("/v1/chat/completions/") || path.Equals("/v1/messages/")) ||
             context.Items["LLMGateway.ApiKeyId"] is not int device || device <= 0)

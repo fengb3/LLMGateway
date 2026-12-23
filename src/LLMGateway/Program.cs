@@ -35,6 +35,11 @@ public class Program
             builder.Configuration.GetSection(GatewayOptions.SectionName));
 
         builder.Services.PostConfigure<GatewayOptions>(options => options.LoadAdminKeyFile());
+        builder.Services.AddOptions<GatewayOptions>()
+            .Validate(o => !o.UsesServerLogin || (o.SubscriptionOnly &&
+                Path.IsPathFullyQualified(o.CodexSessionSocket!)),
+                "Server login requires subscription-only mode and an absolute CodexSessionSocket path.")
+            .ValidateOnStart();
 
         // Database – EF Core with SQLite
         var dbPath = builder.Configuration["Gateway:DatabasePath"] ?? "gateway.db";
@@ -109,11 +114,12 @@ public class Program
         app.MapAdminProviderEndpoints();
         app.MapAdminApiKeyEndpoints();
         app.MapDeviceReporting();
-        app.MapCodexEndpoints();
+        var serverLogin = app.Services.GetRequiredService<IOptions<GatewayOptions>>().Value.UsesServerLogin;
+        app.MapCodexEndpoints(serverLogin);
         app.MapUsage();
 
         // ── OpenAI-compatible API ───────────────────────────────────────────
-        app.MapModelEndpoints();
+        if (!serverLogin) app.MapModelEndpoints();
         app.MapChatCompletionEndpoints();
 
         // ── Anthropic-compatible API ────────────────────────────────────────

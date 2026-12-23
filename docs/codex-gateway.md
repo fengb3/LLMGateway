@@ -1,5 +1,7 @@
 # Codex CLI 个人订阅网关
 
+这页介绍默认的客户端登录模式。若登录已放在本人自有主机上，请使用[个人主机登录模式](server-login.md)的单 Key 设置。不要混用两套配置。
+
 同一个人每台设备单独创建一把网关 Key，逐台撤销。只在本人控制、信任的 HTTPS 网关上使用。网关在转发时能看到登录令牌和请求明文。不得共享账号、代登录或作为第三方代理。
 
 按 [ChatGPT 登录穿过网关](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway#sign-in-with-chatgpt-through-a-gateway) 和 [网关兼容性要求](https://learn.chatgpt.com/codex/enterprise/gateway-compatibility)，订阅推理只到 `https://chatgpt.com/backend-api/codex`。网关不保存会话，不替换模型，不接入 provider 路由或付费回退。工作区、套餐、模型权限和额度仍由第一方判定。网关只验证设备和凭证格式，无法证明两台设备属于同一个人。

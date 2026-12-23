@@ -1,5 +1,7 @@
 # 按设备查询转发用量
 
+启用[个人主机登录](server-login.md)后，`POST /v1/responses` 也纳入相同统计。非流式记录最终 JSON，流式记录 SSE 终态。一次工具调用可能带来下一轮推理请求。
+
 每台设备使用独立的网关 Key。认证中间件成功后在 `HttpContext.Items["LLMGateway.ApiKeyId"]` 写入正整数，随后运行 `UsageMiddleware`。转发层仍须独立检查设备 ID。管理认证由统一的 `/admin/*` 策略提供，反向代理另限制管理入口仅回环可达。
 
 只统计通过认证的 POST 推理请求，按请求开始时的 UTC 日期、设备 ID 和上游返回的模型分桶。支持 `/codex/responses`，兼容模式另有 `/v1/chat/completions` 和 `/v1/messages`。列表、健康检查、管理路径以及 `/device/usage` 自报均排除。没有读取请求体、请求头或 URL 参数来推断模型，响应中没有可识别模型时归入 `unknown`。可识别名称最长 80 个 ASCII 字母、数字、点、短横线或下划线，以 gpt-、claude-、codex- 或 o 加非零数字开头。仅接入可信的上游模型名称，勿在模型别名中包含敏感信息。
