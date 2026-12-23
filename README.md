@@ -2,14 +2,14 @@
 
 为本人多台设备提供独立网关 Key、HTTP 管理 API 和分设备统计，基于 .NET 10，无 GUI。订阅转发只支持本人以 ChatGPT 登录的 Codex CLI，固定发往 ChatGPT Codex 上游，不提供通用订阅 API，也不会自动回退到付费 provider。禁止共用账号、代登录或替他人转发。
 
-**启用前先核对** [官方支持地区](https://help.openai.com/en/articles/7947663-chatgpt-supported-countries)、套餐和工作区资格，以及[本人登录穿过网关的要求](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway#sign-in-with-chatgpt-through-a-gateway)。本项目只用模拟身份做过协议验证，未验证真实授权或线上额度。地区不支持或资格未明确时保持关闭。
+**启用前先核对** [官方支持地区](https://help.openai.com/en/articles/7947663-chatgpt-supported-countries)、套餐和工作区资格，以及[本人登录穿过网关的要求](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway#sign-in-with-chatgpt-through-a-gateway)。CI 使用模拟身份做协议验证，实际可用模型和额度取决于本人登录的账号。地区不支持或资格未明确时保持关闭。
 
 ## 拉取并启动
 
-Linux amd64，使用普通 Docker 用户映射。以下以正式版 0.1.0 为例，发布前请替换为实际已公开的 RC 标签或镜像摘要。仅绑定本机，管理密钥通过只读文件挂载。已有部署请先看[备份与升级](docs/deploy.md#数据与升级)。
+Linux amd64，使用普通 Docker 用户映射。以下以正式版 0.1.1 为例。该版本修复了部分订阅事件流中模型名称和 Token 用量漏记的问题。仅绑定本机，管理密钥通过只读文件挂载。已有部署请先看[备份与升级](docs/deploy.md#数据与升级)。
 
 ```sh
-image=ghcr.io/fengb3/llmgateway:0.1.0
+image=ghcr.io/fengb3/llmgateway:0.1.1
 docker pull "$image"
 export GATEWAY_ADMIN_FILE=/etc/llmgateway/admin.key
 sudo install -d -m 0700 /etc/llmgateway
