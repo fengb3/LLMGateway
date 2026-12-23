@@ -1,0 +1,160 @@
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.Extensions.Options;
+using System.Net;
+
+namespace LLMGateway.Services;
+
+public static class CodexRegistration
+{
+    public static IServiceCollection AddCodexRelay(this IServiceCollection services)
+    {
+        services.AddHttpClient<CodexRelay>(client => client.Timeout = Timeout.InfiniteTimeSpan)
+            .RemoveAllLoggers()
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+            {
+                AllowAutoRedirect = false,
+                UseCookies = false,
+                UseProxy = false,
+                MaxResponseDrainSize = 0,
+                ConnectTimeout = TimeSpan.FromSeconds(30),
+                ActivityHeadersPropagator = null
+            });
+        return services;
+    }
+}
+
+public sealed class CodexRelayOptions
+{
+    public TimeSpan IdleTimeout { get; set; } = TimeSpan.FromMinutes(5);
+}
+
+public sealed class CodexRelay(HttpClient client, IOptions<CodexRelayOptions> options)
+{
+    internal const long MaxBytes = 200L * 1024 * 1024;
+    private const string Origin = "https://chatgpt.com/backend-api/codex/";
+    private static readonly string[] RequestHeaders =
+    [
+        "Authorization", "ChatGPT-Account-ID", "User-Agent", "Originator", "Version",
+        "Accept", "OpenAI-Beta", "Session-Id", "Thread-Id", "Session_id", "Conversation_id",
+        "X-Codex-Parent-Thread-Id", "X-OpenAI-Subagent",
+        "X-Codex-Turn-State", "X-Codex-Turn-Metadata", "X-Codex-Beta-Features",
+        "X-Codex-Window-Id", "X-Client-Request-Id", "If-None-Match"
+    ];
+
+    internal async Task ForwardAsync(HttpContext context, bool post, string query)
+    {
+        var request = context.Request;
+        var response = context.Response;
+        // One deadline shared by upload, header wait and response streaming. Never
+        // impose a total lifetime on a healthy transfer.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
+        var idleTimeout = options.Value.IdleTimeout;
+        void Progress() => deadline.CancelAfter(idleTimeout);
+        Progress();
+        var cancel = deadline.Token;
+        using var outgoing = new HttpRequestMessage(post ? HttpMethod.Post : HttpMethod.Get,
+            Origin + (post ? "responses" : "models" + query));
+        foreach (var name in RequestHeaders)
+            if (request.Headers.TryGetValue(name, out var values))
+                outgoing.Headers.TryAddWithoutValidation(name, values.ToArray());
+
+        if (post)
+        {
+            outgoing.Content = new Upload(request.Body, request.ContentLength, Progress);
+            outgoing.Content.Headers.ContentType = new("application/json");
+        }
+
+        try
+        {
+            using var upstream = await client.SendAsync(outgoing, HttpCompletionOption.ResponseHeadersRead, cancel);
+            Progress();
+            var status = (int)upstream.StatusCode;
+            if ((status is >= 300 and < 400 && status != 304) || status < 200)
+            {
+                response.StatusCode = 502;
+                return;
+            }
+
+            response.StatusCode = status;
+            if (upstream.Headers.RetryAfter is { } retry)
+                response.Headers.RetryAfter = retry.ToString();
+            if (status >= 400)
+            {
+                // Never mirror upstream error text (it can quote input or credentials).
+                response.ContentType = "application/json";
+                await response.WriteAsync("{\"error\":{\"message\":\"Codex upstream rejected request\"}}", cancel);
+                return;
+            }
+
+            foreach (var name in new[] { "ETag", "X-Codex-Turn-State", "X-Models-Etag", "X-Request-Id" })
+                if (upstream.Headers.TryGetValues(name, out var values))
+                    response.Headers[name] = values.ToArray();
+            if (status is 204 or 304)
+                return;
+
+            response.ContentType = upstream.Content.Headers.ContentType?.MediaType switch
+            {
+                "text/event-stream" => "text/event-stream",
+                "application/json" => "application/json",
+                _ => "application/octet-stream"
+            };
+            context.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
+            response.Headers["X-Accel-Buffering"] = "no";
+            await using var stream = await upstream.Content.ReadAsStreamAsync(cancel);
+            var buffer = new byte[64 * 1024];
+            int count;
+            while ((count = await stream.ReadAsync(buffer, cancel)) != 0)
+            {
+                Progress();
+                await response.Body.WriteAsync(buffer.AsMemory(0, count), cancel);
+                await response.Body.FlushAsync(cancel);
+                Progress();
+            }
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
+        {
+            if (response.HasStarted || context.RequestAborted.IsCancellationRequested)
+            {
+                context.Abort();
+                return;
+            }
+
+            response.Clear();
+            response.Headers.CacheControl = "no-store";
+            response.StatusCode = cancel.IsCancellationRequested ? 504 : ex.GetBaseException() switch
+            {
+                BadHttpRequestException bad => bad.StatusCode,
+                TimeoutException => 504,
+                _ => 502
+            };
+        }
+    }
+
+    // The request stream belongs to Kestrel. Bound chunked bodies even on other hosts.
+    private sealed class Upload(Stream input, long? length, Action progress) : HttpContent
+    {
+        protected override bool TryComputeLength(out long size)
+        {
+            size = length.GetValueOrDefault();
+            return length.HasValue;
+        }
+
+        protected override Task SerializeToStreamAsync(Stream target, TransportContext? context) =>
+            SerializeToStreamAsync(target, context, CancellationToken.None);
+
+        protected override async Task SerializeToStreamAsync(Stream target, TransportContext? context, CancellationToken token)
+        {
+            var buffer = new byte[64 * 1024];
+            long total = 0;
+            int count;
+            while ((count = await input.ReadAsync(buffer, token)) != 0)
+            {
+                if ((total += count) > MaxBytes)
+                    throw new BadHttpRequestException("Request too large", 413);
+                progress();
+                await target.WriteAsync(buffer.AsMemory(0, count), token);
+                progress();
+            }
+        }
+    }
+}

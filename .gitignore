@@ -485,3 +485,15 @@ $RECYCLE.BIN/
 src/LLMGateway/gateway.db
 src/LLMGateway/appsettings.json
 .claude/settings.local.json
+
+# Local runtime state and credentials
+.env.*
+!.env.example
+**/appsettings*.json
+**/*.db
+**/*.db-*
+**/*.sqlite*
+**/*.key
+**/*.pem
+**/secrets/
+/data/

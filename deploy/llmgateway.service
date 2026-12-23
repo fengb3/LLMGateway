@@ -1,0 +1,27 @@
+[Unit]
+Description=Personal LLM Gateway
+After=network-online.target
+
+[Service]
+Type=exec
+DynamicUser=yes
+WorkingDirectory=/opt/llmgateway
+StateDirectory=llmgateway
+StateDirectoryMode=0700
+UMask=0077
+LoadCredential=gateway_admin_key:/etc/llmgateway/admin.key
+Environment=Gateway__AdminKeyFile=%d/gateway_admin_key
+Environment=Gateway__DatabasePath=/var/lib/llmgateway/gateway.db
+Environment=Gateway__SubscriptionOnly=true
+Environment=ASPNETCORE_URLS=http://127.0.0.1:8080
+ExecStart=/usr/bin/dotnet /opt/llmgateway/LLMGateway.dll
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

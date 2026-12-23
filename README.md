@@ -1,223 +1,52 @@
 # LLMGateway
 
-An **ASP.NET Core** LLM gateway that accepts both **OpenAI** and **Anthropic** compatible requests and routes them to configured upstream providers based on model name.
+个人设备使用的 .NET 10 网关，提供 HTTP 管理 API，无 GUI。每台设备有独立的网关 Key，Codex CLI 仍使用本人 ChatGPT 登录。订阅请求只发往固定的 ChatGPT Codex 上游，失败时不会自动切换到付费 API。请遵守套餐和工作区授权，禁止共用账号、代登录或为其他用户转发。
 
-## Features
+## 快速启动
 
-- **Model-based routing** – map any model name to any OpenAI-compatible provider
-- **Dual API compatibility** – OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`) formats, with automatic conversion
-- **Dual API key authentication** – admin keys (config-based) and user keys (DB-managed)
-- **Dynamic API key management** – generate / revoke user API keys via the admin API
-- **Streaming support** – server-sent events (SSE) proxied transparently for both API formats
-- **Multi-project architecture** – separated into Web, Data, Models, and Tests layers
+Linux amd64 安装 Docker 后，在仓库根目录执行以下命令。示例使用源码本地构建，创建新的管理文件和持久卷。已有部署请先看[备份与升级](docs/deploy.md#数据与升级)。
 
-## Endpoints
+```sh
+docker build -t gateway:local .
+export GATEWAY_IMAGE=gateway:local
+export GATEWAY_ADMIN_FILE=/etc/llmgateway/admin.key
+sudo install -d -m 0700 /etc/llmgateway
+sudo sh -ec 'set -C; umask 077; openssl rand -hex 32 > "$1"; chown 1654:1654 "$1"; chmod 0400 "$1"' sh "$GATEWAY_ADMIN_FILE"
+docker compose up -d --wait
+curl -fsS http://127.0.0.1:8080/health
+```
 
-### Public
+使用已发布镜像时，跳过构建并把 `GATEWAY_IMAGE` 改为 `ghcr.io/fengb3/llmgateway:0.1.0` 或实际发布的版本或摘要。默认只绑定回环地址。管理文件必须能由容器 UID 1654 读取。其他用户映射、Rootless Podman、systemd 和 HTTPS 入口见[部署指南](docs/deploy.md)。
 
-| Method | Path      | Auth | Description  |
-|--------|-----------|------|--------------|
-| `GET`  | `/health` | None | Health check |
+## 为每台设备发放和撤销 Key
 
-### User API (requires user API key)
+在网关宿主机的私有终端中操作。下方函数从文件读取管理密钥，通过标准输入给 curl，不把密钥写入命令参数。创建响应中的 `key` **仅显示一次**，立即保存到对应设备的密钥库。请关闭终端录制和命令跟踪。
 
-| Method | Path                   | Description                                              |
-|--------|------------------------|----------------------------------------------------------|
-| `GET`  | `/v1/models`           | List all configured models                               |
-| `POST` | `/v1/chat/completions` | OpenAI-compatible chat completions (streaming & non-streaming) |
-| `POST` | `/v1/messages`         | Anthropic-compatible messages API (streaming & non-streaming) |
-
-### Admin API (requires admin API key)
-
-| Method   | Path                    | Description                            |
-|----------|-------------------------|----------------------------------------|
-| `GET`    | `/admin/providers`      | List all providers                     |
-| `GET`    | `/admin/providers/{id}` | Get a provider                         |
-| `POST`   | `/admin/providers`      | Create a provider                      |
-| `PUT`    | `/admin/providers/{id}` | Update a provider                      |
-| `DELETE` | `/admin/providers/{id}` | Delete a provider                      |
-| `GET`    | `/admin/apikeys`        | List all user API keys                 |
-| `GET`    | `/admin/apikeys/{id}`   | Get an API key                         |
-| `POST`   | `/admin/apikeys`        | Generate a new user API key            |
-| `PUT`    | `/admin/apikeys/{id}`   | Update an API key (name/active/expiry) |
-| `DELETE` | `/admin/apikeys/{id}`   | Delete an API key                      |
-
-## Configuration
-
-Edit `appsettings.json` (or use environment variables / user secrets):
-
-```json
-{
-  "Gateway": {
-    "DatabasePath": "gateway.db",
-    "Providers": [
-      {
-        "Name": "DeepSeek",
-        "BaseUrl": "https://api.deepseek.com",
-        "ApiKey": "sk-YOUR_DEEPSEEK_KEY",
-        "Models": ["deepseek-chat", "deepseek-reasoner"]
-      }
-    ],
-    "AdminApiKeys": [
-      {
-        "Key": "sk-admin-change-me",
-        "Name": "default-admin",
-        "IsActive": true
-      }
-    ]
-  }
+```sh
+admin() {
+  endpoint=$1
+  shift
+  sudo awk '{print "Authorization: Bearer " $0}' "$GATEWAY_ADMIN_FILE" |
+    curl -fsS --noproxy '*' -H @- "http://127.0.0.1:8080/admin/$endpoint" "$@"
 }
+admin apikeys -H 'Content-Type: application/json' -d '{"name":"laptop"}'
+admin apikeys
+admin usage
+admin usage/reported
 ```
 
-- **Providers** are seeded into the database on first run (if the table is empty) and can then be managed via the admin API.
-- **AdminApiKeys** are used to authenticate `/admin/*` requests. Configure them in `appsettings.json` or via environment variables.
-- **User API keys** are managed entirely through the admin API (`POST /admin/apikeys`). The plaintext key is returned only once at creation time.
+用返回的实际 ID 替换下方数字。先停用，确认后再永久撤销。已放行的流可继续，新请求立即受限。
 
-## Running
-
-```bash
-cd src/LLMGateway
-dotnet run
+```sh
+admin apikeys/7 -X PUT -H 'Content-Type: application/json' -d '{"isActive":false}'
+admin apikeys/7 -X DELETE
 ```
 
-The server starts at `http://localhost:5273` by default.
+- **管理** 通过回环或受保护的隧道访问 `/admin/*`，仍需管理 Key。可另设 `Gateway__AdminApiKeys__0__Key` 和 `Gateway__AdminApiKeys__0__ReadOnly=true` 供只读查询。管理文件缺失或不可读时拒绝全部管理请求。[设备与权限](docs/access.md)
+- **推理** 仅向本人信任的 HTTPS 网关发送凭据。基址为 `https://gateway.example/codex`，设备 Key 通过 `X-Gateway-Key` 发送，客户端本人登录使用 `Authorization`。网关在转发期间可见凭证和正文。不要上传登录文件，不要把管理 Key 配到客户端。[Codex CLI 配置](docs/codex-gateway.md)
+- **统计** `GET /admin/usage` 展示按设备、模型和日期聚合的转发用量。可选的 `POST /device/usage` 只用设备 Key，自报汇总单独查询 `GET /admin/usage/reported`。两者不能用于推算订阅剩余额度。[统计口径与限制](docs/usage.md)
+- **兼容模式** 默认 `Gateway__SubscriptionOnly=true` 拒绝 `/v1` 和 provider 管理。显式设为 false 并配置可信 HTTPS 地址才可使用原 OpenAI、Anthropic 兼容路由，可能产生费用。Codex 转发始终独立。
 
-## Testing
+## 开发验证
 
-```bash
-# Run all tests
-dotnet test tests/LLMGateway.Tests
-
-# Run with verbose output
-dotnet test tests/LLMGateway.Tests --verbosity normal
-```
-
-The test project uses **xUnit**, **Moq**, and **FluentAssertions**. It includes:
-- Unit tests for the Anthropic↔OpenAI format converters
-- Unit tests for `ProviderRouter` and `ProxyService`
-- Middleware tests for API key authentication
-- SQLite in-memory integration tests for repositories
-
-## Quick Start
-
-```bash
-# 1. Generate a user API key (using the admin key)
-curl -X POST http://localhost:5273/admin/apikeys \
-  -H "Authorization: Bearer sk-admin-change-me" \
-  -H "Content-Type: application/json" \
-  -d '{"name": "my-app"}'
-# Response includes "key": "sk-gw-..." — save it, it won't be shown again
-
-# 2. List available models
-curl http://localhost:5273/v1/models \
-  -H "Authorization: Bearer sk-gw-YOUR_KEY"
-
-# 3. OpenAI-compatible chat completion
-curl http://localhost:5273/v1/chat/completions \
-  -H "Authorization: Bearer sk-gw-YOUR_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "deepseek-chat",
-    "messages": [{"role": "user", "content": "Hello!"}]
-  }'
-
-# 4. Anthropic-compatible messages
-curl http://localhost:5273/v1/messages \
-  -H "Authorization: Bearer sk-gw-YOUR_KEY" \
-  -H "Content-Type: application/json" \
-  -H "anthropic-version: 2023-06-01" \
-  -d '{
-    "model": "deepseek-chat",
-    "max_tokens": 1024,
-    "messages": [{"role": "user", "content": "Hello!"}]
-  }'
-
-# 5. Streaming chat completion (OpenAI)
-curl http://localhost:5273/v1/chat/completions \
-  -H "Authorization: Bearer sk-gw-YOUR_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "deepseek-chat",
-    "messages": [{"role": "user", "content": "Hello!"}],
-    "stream": true
-  }'
-```
-
-## Project Structure
-
-```
-LLMGateway.slnx
-src/
-  LLMGateway.Data/                # Database layer (EF Core / SQLite)
-    Entities/
-      ProviderEntity.cs
-      ApiKeyEntity.cs
-    Repositories/
-      IProviderRepository.cs
-      SqliteProviderRepository.cs
-      IApiKeyRepository.cs
-      SqliteApiKeyRepository.cs
-    AppDbContext.cs
-    DatabaseInitializer.cs
-
-  LLMGateway.Models/              # Request/Response DTOs
-    Admin/
-      CreateProviderRequest.cs
-      UpdateProviderRequest.cs
-      ProviderResponse.cs
-      CreateApiKeyRequest.cs
-      UpdateApiKeyRequest.cs
-      ApiKeyResponse.cs
-      ApiKeyCreatedResponse.cs
-    OpenAI/
-      ChatCompletionRequest.cs
-      ChatCompletionResponse.cs
-      ErrorResponse.cs
-      ModelListResponse.cs
-      OpenAITool.cs
-      OpenAIToolCall.cs
-    Anthropic/
-      AnthropicMessagesRequest.cs
-      AnthropicMessagesResponse.cs
-      AnthropicContentBlocks.cs
-      AnthropicSseEvents.cs
-      AnthropicTool.cs
-      AnthropicErrorResponse.cs
-    HealthResponse.cs
-
-  LLMGateway/                     # Web host (ASP.NET Core)
-    Configuration/
-      GatewayOptions.cs
-      ProviderOptions.cs
-    Endpoints/
-      AdminProviderEndpoints.cs
-      AdminApiKeyEndpoints.cs
-      ChatCompletionEndpoints.cs
-      ModelEndpoints.cs
-      AnthropicMessagesEndpoints.cs
-    Middleware/
-      ApiKeyMiddleware.cs
-    Services/
-      IProviderRouter.cs
-      ProviderRouter.cs
-      ProxyService.cs
-      AnthropicOpenAIConverter.cs
-      AnthropicSseConverter.cs
-    AppJsonSerializerContext.cs
-    Program.cs
-    appsettings.json
-
-tests/
-  LLMGateway.Tests/               # Unit & integration tests
-    Services/
-      AnthropicOpenAIConverterTests.cs
-      AnthropicSseConverterTests.cs
-      ProviderRouterTests.cs
-      ProxyServiceTests.cs
-    Middleware/
-      ApiKeyMiddlewareTests.cs
-    Data/
-      SqliteTestBase.cs
-      SqliteProviderRepositoryTests.cs
-      SqliteApiKeyRepositoryTests.cs
-```
+安装 .NET 10 SDK，执行 `dotnet restore && dotnet test -c Release --no-restore`。使用假凭据和本地替身测试，不需要真实登录。容器冒烟执行 `python3 deploy/smoke.py gateway:local`。发布标签规则和匿名拉取检查见[交付说明](docs/deploy.md#验证和发布)。

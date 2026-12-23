@@ -24,7 +24,7 @@ public class SqliteApiKeyRepository : IApiKeyRepository
 
     public async Task<ApiKeyEntity?> GetByKeyHashAsync(string keyHash, CancellationToken ct = default)
     {
-        return await _db.ApiKeys.FirstOrDefaultAsync(k => k.KeyHash == keyHash, ct);
+        return await _db.ApiKeys.AsNoTracking().FirstOrDefaultAsync(k => k.KeyHash == keyHash, ct);
     }
 
     public async Task<ApiKeyEntity> AddAsync(ApiKeyEntity entity, CancellationToken ct = default)

@@ -4,11 +4,11 @@ using LLMGateway.Data.Repositories;
 using LLMGateway.Endpoints;
 using LLMGateway.Middleware;
 using LLMGateway.Models;
+using LLMGateway.Reporting;
 using LLMGateway.Services;
+using LLMGateway.Usage;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
-using Serilog;
-using Serilog.Sinks.SystemConsole.Themes;
 
 namespace LLMGateway;
 
@@ -18,25 +18,11 @@ public class Program
     {
         var builder = WebApplication.CreateSlimBuilder(args);
 
-        builder.Services.AddSerilog(loggerConfig =>
-        {
-            loggerConfig
-                .MinimumLevel.Information()
-                .Enrich.FromLogContext()
-                .WriteTo.Console(
-                    theme: AnsiConsoleTheme.Code,
-                    outputTemplate:
-                        "{NewLine}╔─{Timestamp:HH:mm:ss} [{Level:u4}] ({SourceContext}) {NewLine}╚─{Message:lj}{NewLine}{Exception}")
-                .WriteTo.File(
-                    path: "logs/llmgateway-.log",
-                    rollingInterval: RollingInterval.Day,
-                    retainedFileCountLimit: 14,
-                    fileSizeLimitBytes: 20_000_000,
-                    rollOnFileSizeLimit: true,
-                    shared: true,
-                    outputTemplate:
-                        "{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} {Level:u4} {Message:lj}{NewLine}{Exception}");
-        });
+        // No request, payload, SQL or exception details in the default logs.
+        builder.Logging.ClearProviders();
+        builder.Logging.AddSimpleConsole(options => options.SingleLine = true);
+        builder.Logging.AddFilter((category, level) =>
+            category == "Microsoft.Hosting.Lifetime" && level >= LogLevel.Information);
 
         // JSON serialization (source-generated)
         builder.Services.ConfigureHttpJsonOptions(options =>
@@ -48,8 +34,13 @@ public class Program
         builder.Services.Configure<GatewayOptions>(
             builder.Configuration.GetSection(GatewayOptions.SectionName));
 
+        builder.Services.PostConfigure<GatewayOptions>(options => options.LoadAdminKeyFile());
+
         // Database – EF Core with SQLite
         var dbPath = builder.Configuration["Gateway:DatabasePath"] ?? "gateway.db";
+        builder.Services.AddDeviceReporting(dbPath);
+        builder.Services.AddSingleton(sp => new UsageStore(dbPath, sp.GetRequiredService<ILogger<UsageStore>>()));
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<UsageStore>());
         builder.Services.AddDbContext<AppDbContext>(options =>
             options.UseSqlite($"Data Source={dbPath}"));
         builder.Services.AddScoped<IProviderRepository, SqliteProviderRepository>();
@@ -60,8 +51,10 @@ public class Program
         builder.Services.AddHttpClient("upstream")
             .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
             {
-                AllowAutoRedirect = false
+                AllowAutoRedirect = false,
+                UseCookies = false
             })
+            .AddHttpMessageHandler(() => new ProviderErrorHandler())
             .ConfigureHttpClient(client =>
             {
                 client.Timeout = TimeSpan.FromMinutes(5);
@@ -70,16 +63,20 @@ public class Program
         builder.Services.AddHttpClient("upstream-streaming")
             .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
             {
-                AllowAutoRedirect = false
+                AllowAutoRedirect = false,
+                UseCookies = false
             })
+            .AddHttpMessageHandler(() => new ProviderErrorHandler())
             .ConfigureHttpClient(client =>
             {
                 client.Timeout = Timeout.InfiniteTimeSpan;
             });
 
         // Gateway services
-        builder.Services.AddScoped<IProviderRouter, ProviderRouter>();
+        builder.Services.AddScoped<ProviderRouter>();
+        builder.Services.AddScoped<IProviderRouter, RestrictedProviderRouter>();
         builder.Services.AddScoped<ProxyService>();
+        builder.Services.AddCodexRelay();
 
         var app = builder.Build();
 
@@ -89,6 +86,7 @@ public class Program
             var initializer = scope.ServiceProvider.GetRequiredService<DatabaseInitializer>();
             var gatewayOptions = scope.ServiceProvider.GetRequiredService<IOptions<GatewayOptions>>().Value;
             var seedProviders = gatewayOptions.Providers
+                .Where(p => gatewayOptions.Allows(p.BaseUrl) && gatewayOptions.ValidProviderKey(p.ApiKey))
                 .Select(p => new SeedProvider
                 {
                     Name = p.Name,
@@ -102,6 +100,7 @@ public class Program
 
         // API key authentication
         app.UseMiddleware<ApiKeyMiddleware>();
+        app.UseMiddleware<UsageMiddleware>();
 
         // ── Health ──────────────────────────────────────────────────────────
         app.MapGet("/health", () => TypedResults.Ok(new HealthResponse()));
@@ -109,6 +108,9 @@ public class Program
         // ── Admin ───────────────────────────────────────────────────────────
         app.MapAdminProviderEndpoints();
         app.MapAdminApiKeyEndpoints();
+        app.MapDeviceReporting();
+        app.MapCodexEndpoints();
+        app.MapUsage();
 
         // ── OpenAI-compatible API ───────────────────────────────────────────
         app.MapModelEndpoints();
