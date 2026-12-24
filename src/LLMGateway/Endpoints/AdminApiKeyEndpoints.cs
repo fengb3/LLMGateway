@@ -41,13 +41,13 @@ public static class AdminApiKeyEndpoints
             var request = await context.Request.ReadFromJsonAsync(
                 AppJsonSerializerContext.Default.CreateApiKeyRequest, ct);
 
-            if (request is null || string.IsNullOrWhiteSpace(request.Name))
+            if (request is null || !ValidName(request.Name) || Utc(request.ExpiresAt) <= DateTime.UtcNow)
             {
                 return Results.BadRequest(new ErrorResponse
                 {
                     Error = new ErrorDetail
                     {
-                        Message = "Name is required.",
+                        Message = "Provide a device name and, if specified, a future expiration.",
                         Type = "invalid_request_error",
                         Code = "missing_fields"
                     }
@@ -72,7 +72,7 @@ public static class AdminApiKeyEndpoints
                 Name = request.Name,
                 IsActive = true,
                 CreatedAt = now,
-                ExpiresAt = request.ExpiresAt
+                ExpiresAt = Utc(request.ExpiresAt)
             };
 
             var created = await repo.AddAsync(entity, ct);
@@ -109,15 +109,15 @@ public static class AdminApiKeyEndpoints
             var request = await context.Request.ReadFromJsonAsync(
                 AppJsonSerializerContext.Default.UpdateApiKeyRequest, ct);
 
-            if (request is not null)
-            {
-                if (request.Name is not null)
-                    entity.Name = request.Name;
-                if (request.IsActive.HasValue)
-                    entity.IsActive = request.IsActive.Value;
-                if (request.ExpiresAt.HasValue)
-                    entity.ExpiresAt = request.ExpiresAt.Value;
-            }
+            if (request is null || (request.Name is not null && !ValidName(request.Name)))
+                return Results.BadRequest();
+
+            if (request.Name is not null)
+                entity.Name = request.Name;
+            if (request.IsActive.HasValue)
+                entity.IsActive = request.IsActive.Value;
+            if (request.ExpiresAt.HasValue)
+                entity.ExpiresAt = Utc(request.ExpiresAt);
 
             await repo.UpdateAsync(entity, ct);
             return Results.Ok(MapToResponse(entity));
@@ -146,6 +146,13 @@ public static class AdminApiKeyEndpoints
         return app;
     }
 
+    private static bool ValidName(string name) =>
+        !string.IsNullOrWhiteSpace(name) && name.Length <= 128 && !name.Any(char.IsControl);
+
+    // SQLite returns UTC timestamps with Kind=Unspecified.
+    private static DateTime? Utc(DateTime? value) => value is not { } time ? null :
+        time.Kind == DateTimeKind.Local ? time.ToUniversalTime() : DateTime.SpecifyKind(time, DateTimeKind.Utc);
+
     private static ApiKeyResponse MapToResponse(ApiKeyEntity entity)
     {
         return new ApiKeyResponse
@@ -155,7 +162,7 @@ public static class AdminApiKeyEndpoints
             Name = entity.Name,
             IsActive = entity.IsActive,
             CreatedAt = entity.CreatedAt,
-            ExpiresAt = entity.ExpiresAt
+            ExpiresAt = Utc(entity.ExpiresAt)
         };
     }
 }

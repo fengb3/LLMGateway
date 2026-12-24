@@ -1,0 +1,15 @@
+**
+!Directory.Build.props
+!global.json
+!src/*/*.csproj
+!src/**/*.cs
+**/bin/**
+**/obj/**
+**/Properties/**
+**/.*/**
+**/secrets/**
+**/logs/**
+**/*.user.cs
+!tools/bench/Bench.csproj
+!tools/bench/Program.cs
+!tools/bench/Server.cs

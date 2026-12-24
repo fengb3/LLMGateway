@@ -1,0 +1,23 @@
+services:
+  gateway:
+    image: ${GATEWAY_IMAGE:-ghcr.io/fengb3/llmgateway:latest}
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - gateway-data:/data
+    secrets:
+      - gateway_admin_key
+    environment:
+      Gateway__AdminKeyFile: /run/secrets/gateway_admin_key
+      Gateway__SubscriptionOnly: "true"
+volumes:
+  gateway-data:
+secrets:
+  gateway_admin_key:
+    file: ${GATEWAY_ADMIN_FILE:?Set GATEWAY_ADMIN_FILE to an absolute path outside the checkout}

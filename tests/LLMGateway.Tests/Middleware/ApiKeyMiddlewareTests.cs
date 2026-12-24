@@ -27,6 +27,7 @@ public class ApiKeyMiddlewareTests
         _mockOptions = new Mock<IOptionsSnapshot<GatewayOptions>>();
         _mockOptions.Setup(o => o.Value).Returns(new GatewayOptions
         {
+            SubscriptionOnly = false,
             AdminApiKeys =
             [
                 new AdminApiKeyEntry { Key = AdminKey, Name = "Test Admin", IsActive = true }
@@ -42,6 +43,7 @@ public class ApiKeyMiddlewareTests
     private DefaultHttpContext CreateHttpContext(string path, string? bearerToken = null, string? xApiKey = null)
     {
         var context = new DefaultHttpContext();
+        context.Request.Method = HttpMethods.Get;
         context.Request.Path = path;
         context.Response.Body = new MemoryStream();
 
@@ -95,6 +97,7 @@ public class ApiKeyMiddlewareTests
         var mockOptions = new Mock<IOptionsSnapshot<GatewayOptions>>();
         mockOptions.Setup(o => o.Value).Returns(new GatewayOptions
         {
+            SubscriptionOnly = false,
             AdminApiKeys = [new AdminApiKeyEntry { Key = AdminKey, Name = "Inactive", IsActive = false }]
         });
 
@@ -194,5 +197,32 @@ public class ApiKeyMiddlewareTests
         using var reader = new StreamReader(context.Response.Body);
         var body = await reader.ReadToEndAsync();
         body.Should().Contain("missing_api_key");
+    }
+
+    [Fact]
+    public async Task InvalidKeysDoNotConsumeSlotsAndExceptionsReleaseThem()
+    {
+        _mockOptions.Object.Value.MaxConcurrentRequestsPerDevice = 1;
+        _mockRepo.Setup(r => r.GetByKeyHashAsync(UserKeyHash, default))
+            .ReturnsAsync(new ApiKeyEntity { Id = 1 });
+        var calls = 0;
+        var middleware = CreateMiddleware(_ =>
+        {
+            if (++calls == 1)
+                throw new OperationCanceledException();
+            return Task.CompletedTask;
+        });
+        async Task<int> Attempt(string key)
+        {
+            var context = CreateHttpContext("/v1/models", key);
+            await middleware.InvokeAsync(context, _mockOptions.Object, _mockRepo.Object);
+            return context.Response.StatusCode;
+        }
+        for (int i = 0; i < 1100; i++)
+            Assert.Equal(401, await Attempt($"sk-gw-invalid-{i}"));
+        await Assert.ThrowsAsync<OperationCanceledException>(() => Attempt(UserKey));
+        Assert.Equal(200, await Attempt(UserKey));
+        _mockRepo.Verify(r => r.GetByKeyHashAsync(It.IsAny<string>(), default), Times.Exactly(1102));
+        _mockRepo.VerifyNoOtherCalls();
     }
 }

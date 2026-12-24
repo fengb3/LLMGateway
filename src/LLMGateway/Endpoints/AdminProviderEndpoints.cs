@@ -1,7 +1,9 @@
+using LLMGateway.Configuration;
 using LLMGateway.Data.Entities;
 using LLMGateway.Data.Repositories;
 using LLMGateway.Models.Admin;
 using LLMGateway.Models.OpenAI;
+using Microsoft.Extensions.Options;
 
 namespace LLMGateway.Endpoints;
 
@@ -9,12 +11,13 @@ public static class AdminProviderEndpoints
 {
     public static WebApplication MapAdminProviderEndpoints(this WebApplication app)
     {
+        var settings = app.Services.GetRequiredService<IOptions<GatewayOptions>>().Value;
         var group = app.MapGroup("/admin/providers");
 
         group.MapGet("/", async (IProviderRepository repo, CancellationToken ct) =>
         {
             var entities = await repo.GetAllAsync(ct);
-            var responses = entities.Select(MapToResponse).ToList();
+            var responses = entities.Select(e => MapToResponse(e, settings)).ToList();
             return Results.Ok(responses);
         });
 
@@ -31,7 +34,7 @@ public static class AdminProviderEndpoints
                         Code = "provider_not_found"
                     }
                 })
-                : Results.Ok(MapToResponse(entity));
+                : Results.Ok(MapToResponse(entity, settings));
         });
 
         group.MapPost("/", async (HttpContext context, IProviderRepository repo, CancellationToken ct) =>
@@ -40,14 +43,14 @@ public static class AdminProviderEndpoints
                 AppJsonSerializerContext.Default.CreateProviderRequest, ct);
 
             if (request is null || string.IsNullOrWhiteSpace(request.Name)
-                || string.IsNullOrWhiteSpace(request.BaseUrl)
-                || string.IsNullOrWhiteSpace(request.ApiKey))
+                || !settings.Allows(request.BaseUrl)
+                || !settings.ValidProviderKey(request.ApiKey))
             {
                 return Results.BadRequest(new ErrorResponse
                 {
                     Error = new ErrorDetail
                     {
-                        Message = "Name, BaseUrl, and ApiKey are required.",
+                        Message = "Invalid provider settings or disallowed destination.",
                         Type = "invalid_request_error",
                         Code = "missing_fields"
                     }
@@ -61,7 +64,7 @@ public static class AdminProviderEndpoints
                 {
                     Error = new ErrorDetail
                     {
-                        Message = $"Provider with name '{request.Name}' already exists.",
+                        Message = "Provider already exists.",
                         Type = "invalid_request_error",
                         Code = "duplicate_name"
                     }
@@ -80,7 +83,7 @@ public static class AdminProviderEndpoints
             };
 
             var created = await repo.AddAsync(entity, ct);
-            return Results.Created($"/admin/providers/{created.Id}", MapToResponse(created));
+            return Results.Created($"/admin/providers/{created.Id}", MapToResponse(created, settings));
         });
 
         group.MapPut("/{id:int}", async (int id, HttpContext context, IProviderRepository repo, CancellationToken ct) =>
@@ -102,22 +105,22 @@ public static class AdminProviderEndpoints
             var request = await context.Request.ReadFromJsonAsync(
                 AppJsonSerializerContext.Default.UpdateProviderRequest, ct);
 
-            if (request is not null)
-            {
-                if (request.Name is not null)
-                    entity.Name = request.Name;
-                if (request.BaseUrl is not null)
-                    entity.BaseUrl = request.BaseUrl;
-                if (request.ApiKey is not null)
-                    entity.ApiKey = request.ApiKey;
-                if (request.Models is not null)
-                    entity.Models = request.Models;
-                if (request.IsEnabled.HasValue)
-                    entity.IsEnabled = request.IsEnabled.Value;
-            }
+            if (request is null || !settings.Allows(entity.BaseUrl) ||
+                (request.BaseUrl is not null && request.BaseUrl != entity.BaseUrl) ||
+                (request.ApiKey is not null && !settings.ValidProviderKey(request.ApiKey)))
+                return Results.BadRequest();
+
+            if (request.Name is not null)
+                entity.Name = request.Name;
+            if (request.ApiKey is not null)
+                entity.ApiKey = request.ApiKey;
+            if (request.Models is not null)
+                entity.Models = request.Models;
+            if (request.IsEnabled.HasValue)
+                entity.IsEnabled = request.IsEnabled.Value;
 
             await repo.UpdateAsync(entity, ct);
-            return Results.Ok(MapToResponse(entity));
+            return Results.Ok(MapToResponse(entity, settings));
         });
 
         group.MapDelete("/{id:int}", async (int id, IProviderRepository repo, CancellationToken ct) =>
@@ -143,18 +146,14 @@ public static class AdminProviderEndpoints
         return app;
     }
 
-    private static ProviderResponse MapToResponse(ProviderEntity entity)
+    private static ProviderResponse MapToResponse(ProviderEntity entity, GatewayOptions settings)
     {
-        var maskedApiKey = entity.ApiKey.Length > 4
-            ? new string('*', entity.ApiKey.Length - 4) + entity.ApiKey[^4..]
-            : new string('*', entity.ApiKey.Length);
-
         return new ProviderResponse
         {
             Id = entity.Id,
             Name = entity.Name,
-            BaseUrl = entity.BaseUrl,
-            ApiKey = maskedApiKey,
+            BaseUrl = settings.Allows(entity.BaseUrl) ? entity.BaseUrl : string.Empty,
+            ApiKey = "***",
             Models = entity.Models,
             IsEnabled = entity.IsEnabled,
             CreatedAt = entity.CreatedAt,
